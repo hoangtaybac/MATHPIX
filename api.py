@@ -273,14 +273,24 @@ def _ocr_page_image(page_image, page_number: int) -> Dict[str, Any]:
     engine = _get_paddle_engine()
     import numpy as np
     image_array = np.asarray(page_image.convert("RGB"))
-    # PaddleOCR 3.x dùng predict(); PaddleOCR 2.x dùng ocr(..., cls=True).
-    if hasattr(engine, "predict"):
-        try:
-            raw = engine.predict(image_array)
-        except Exception:
-            raw = engine.ocr(image_array, cls=True)
+    # PaddleOCR 3.x dùng predict(image) và KHÔNG nhận tham số cls.
+    # PaddleOCR 2.x dùng ocr(image, cls=True). Không fallback từ lỗi predict()
+    # sang ocr(..., cls=True), vì ở PaddleOCR 3.x ocr() có thể chỉ là alias
+    # của predict() và sẽ tiếp tục báo lỗi "unexpected keyword argument cls".
+    predict_fn = getattr(engine, "predict", None)
+    if callable(predict_fn):
+        raw = predict_fn(image_array)
     else:
-        raw = engine.ocr(image_array, cls=True)
+        ocr_fn = getattr(engine, "ocr", None)
+        if not callable(ocr_fn):
+            raise RuntimeError("PaddleOCR không có phương thức predict() hoặc ocr()")
+        try:
+            raw = ocr_fn(image_array, cls=True)
+        except TypeError as exc:
+            # Một số bản trung gian có ocr() nhưng đã bỏ tham số cls.
+            if "cls" not in str(exc):
+                raise
+            raw = ocr_fn(image_array)
     lines = _paddle_result_to_lines(raw)
     markdown, blocks = _join_ocr_lines(lines, page_image)
     return {
