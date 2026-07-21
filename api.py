@@ -52,14 +52,36 @@ def _get_paddle_engine():
             return _PADDLE_ENGINE
         try:
             from paddleocr import PaddleOCR
-            kwargs = {
-                "lang": os.getenv("PADDLE_LANG", "vi"),
-                "use_angle_cls": True,
-                "show_log": False,
-                "use_gpu": _env_bool("USE_GPU", False),
-            }
-            _PADDLE_ENGINE = PaddleOCR(**kwargs)
-            return _PADDLE_ENGINE
+
+            # Tương thích cả PaddleOCR 2.x và 3.x.
+            # Bản 3.x đã bỏ use_gpu/show_log/use_angle_cls và dùng device.
+            use_gpu = _env_bool("USE_GPU", False)
+            lang = os.getenv("PADDLE_LANG", "vi")
+            attempts = [
+                {
+                    "lang": lang,
+                    "device": "gpu:0" if use_gpu else "cpu",
+                    "use_doc_orientation_classify": False,
+                    "use_doc_unwarping": False,
+                    "use_textline_orientation": True,
+                },
+                {
+                    "lang": lang,
+                    "use_angle_cls": True,
+                    "show_log": False,
+                    "use_gpu": use_gpu,
+                },
+                {"lang": lang},
+            ]
+            last_error = None
+            for kwargs in attempts:
+                try:
+                    _PADDLE_ENGINE = PaddleOCR(**kwargs)
+                    return _PADDLE_ENGINE
+                except (TypeError, ValueError) as exc:
+                    last_error = exc
+                    continue
+            raise last_error or RuntimeError("Không thể khởi tạo PaddleOCR")
         except Exception as exc:
             _ENGINE_ERRORS["paddleocr"] = str(exc)
             raise RuntimeError(
@@ -91,31 +113,62 @@ def _get_formula_engine(required: bool = False):
 
 
 def _paddle_result_to_lines(raw) -> List[Dict[str, Any]]:
-    """Chuẩn hóa kết quả PaddleOCR v2/v3 thành danh sách dòng có bbox/text/confidence."""
+    """Chuẩn hóa kết quả PaddleOCR 2.x/3.x thành bbox, text và confidence."""
     lines: List[Dict[str, Any]] = []
     if raw is None:
         return lines
+
+    def add_line(box, text, confidence=0.0):
+        try:
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            bbox = [min(xs), min(ys), max(xs), max(ys)]
+            text = str(text or "").strip()
+            if text:
+                lines.append({"bbox": bbox, "text": text, "confidence": float(confidence or 0.0)})
+        except Exception:
+            pass
+
+    # PaddleOCR 3.x: predict() trả Result/dict có rec_texts, rec_scores, rec_polys.
+    results = raw if isinstance(raw, list) else [raw]
+    for result in results:
+        data = result
+        if not isinstance(data, dict):
+            for attr in ("json", "res"):
+                try:
+                    value = getattr(result, attr)
+                    data = value() if callable(value) else value
+                    if isinstance(data, dict):
+                        break
+                except Exception:
+                    pass
+        if isinstance(data, dict):
+            if isinstance(data.get("res"), dict):
+                data = data["res"]
+            texts = data.get("rec_texts") or data.get("texts") or []
+            scores = data.get("rec_scores") or data.get("scores") or []
+            polys = data.get("rec_polys") or data.get("dt_polys") or data.get("polys") or []
+            if texts and polys:
+                for i, text in enumerate(texts):
+                    add_line(polys[i], text, scores[i] if i < len(scores) else 0.0)
+                continue
+
+    if lines:
+        lines.sort(key=lambda x: (round(x["bbox"][1] / 12), x["bbox"][0]))
+        return lines
+
+    # PaddleOCR 2.x: ocr() thường trả [[[box, (text, score)], ...]].
     pages = raw if isinstance(raw, list) else [raw]
-    # PaddleOCR v2 thường bọc thêm một cấp: [ [box, (text, score)], ... ]
-    if len(pages) == 1 and isinstance(pages[0], list) and pages[0] and isinstance(pages[0][0], list):
-        first = pages[0][0]
-        if len(first) == 2 and isinstance(first[0], (list, tuple)):
-            pages = pages[0]
+    if len(pages) == 1 and isinstance(pages[0], list):
+        pages = pages[0]
     for item in pages:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             continue
         box, rec = item[0], item[1]
         if isinstance(rec, (list, tuple)) and len(rec) >= 2:
-            text, confidence = str(rec[0]), float(rec[1])
+            add_line(box, rec[0], rec[1])
         else:
-            text, confidence = str(rec), 0.0
-        try:
-            xs = [float(p[0]) for p in box]
-            ys = [float(p[1]) for p in box]
-            bbox = [min(xs), min(ys), max(xs), max(ys)]
-        except Exception:
-            continue
-        lines.append({"bbox": bbox, "text": text.strip(), "confidence": confidence})
+            add_line(box, rec, 0.0)
     lines.sort(key=lambda x: (round(x["bbox"][1] / 12), x["bbox"][0]))
     return lines
 
@@ -219,7 +272,15 @@ def _ocr_page_image(page_image, page_number: int) -> Dict[str, Any]:
         raise RuntimeError("Thiếu Pillow")
     engine = _get_paddle_engine()
     import numpy as np
-    raw = engine.ocr(np.asarray(page_image.convert("RGB")), cls=True)
+    image_array = np.asarray(page_image.convert("RGB"))
+    # PaddleOCR 3.x dùng predict(); PaddleOCR 2.x dùng ocr(..., cls=True).
+    if hasattr(engine, "predict"):
+        try:
+            raw = engine.predict(image_array)
+        except Exception:
+            raw = engine.ocr(image_array, cls=True)
+    else:
+        raw = engine.ocr(image_array, cls=True)
     lines = _paddle_result_to_lines(raw)
     markdown, blocks = _join_ocr_lines(lines, page_image)
     return {
