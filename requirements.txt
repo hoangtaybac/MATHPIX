@@ -1,0 +1,12 @@
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+python-multipart==0.0.20
+PyPDF2==3.0.1
+PyMuPDF==1.26.3
+Pillow==11.3.0
+numpy==1.26.4
+pydantic==2.11.7
+paddlepaddle==3.2.2
+paddleocr==3.3.2
+opencv-python-headless==4.11.0.86
+pix2tex==0.1.4
